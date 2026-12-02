@@ -1,0 +1,136 @@
+name: Build iOS IPA
+
+on:
+  push:
+    paths:
+      - "*.zip"
+      - ".github/workflows/build-ipa.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Unpack ZIP and build unsigned IPA
+    # Relay's existing CI uses Xcode 27 on this runner image.
+    runs-on: xcode-27
+    timeout-minutes: 60
+
+    env:
+      # Override this in GitHub Actions repository variables if your iOS
+      # scheme has a different name.
+      IOS_SCHEME: Relay
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Find and unpack source ZIP from repository root
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP_FILE="$(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -iname '*.zip' -print -quit)"
+          if [[ -z "$ZIP_FILE" ]]; then
+            echo "::error::No .zip file found in the repository root. Upload the source ZIP to the root of the repository."
+            exit 1
+          fi
+
+          SOURCE_DIR="$RUNNER_TEMP/relay-source"
+          mkdir -p "$SOURCE_DIR"
+          ditto -x -k "$ZIP_FILE" "$SOURCE_DIR"
+
+          PROJECT_PATH="$(find "$SOURCE_DIR" -type d -name '*.xcodeproj' -print -quit)"
+          if [[ -z "$PROJECT_PATH" ]]; then
+            echo "::error::The ZIP does not contain an .xcodeproj directory."
+            find "$SOURCE_DIR" -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+
+          echo "project_path=$PROJECT_PATH" >> "$GITHUB_OUTPUT"
+          echo "source_dir=$SOURCE_DIR" >> "$GITHUB_OUTPUT"
+          echo "Using project: $PROJECT_PATH"
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "27.1"
+
+      - name: Show available schemes
+        id: schemes
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ steps.source.outputs.project_path }}
+        run: |
+          set -euo pipefail
+          xcodebuild -project "$PROJECT_PATH" -list -json | tee "$RUNNER_TEMP/xcode-list.json"
+
+          python3 - "$RUNNER_TEMP/xcode-list.json" "$IOS_SCHEME" <<'PY'
+          import json, os, sys
+          data = json.load(open(sys.argv[1]))
+          requested = sys.argv[2]
+          schemes = data.get("project", {}).get("schemes", [])
+          print("Available schemes:", ", ".join(schemes) or "(none)")
+          if requested not in schemes:
+              print(f"::error::Scheme '{requested}' not found. Set IOS_SCHEME to an existing iOS scheme.")
+              sys.exit(1)
+          PY
+
+      - name: Resolve Swift packages
+        env:
+          PROJECT_PATH: ${{ steps.source.outputs.project_path }}
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT_PATH" \
+            -scheme "$IOS_SCHEME"
+
+      - name: Build for iOS device
+        env:
+          PROJECT_PATH: ${{ steps.source.outputs.project_path }}
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project "$PROJECT_PATH" \
+            -scheme "$IOS_SCHEME" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_PATH="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" \
+            -maxdepth 1 -type d -name '*.app' -print -quit)"
+
+          if [[ -z "$APP_PATH" ]]; then
+            echo "::error::The iOS build completed but no .app was found in Release-iphoneos."
+            exit 1
+          fi
+
+          IPA_DIR="$RUNNER_TEMP/ipa/Payload"
+          mkdir -p "$IPA_DIR"
+          ditto "$APP_PATH" "$IPA_DIR/$(basename "$APP_PATH")"
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/ipa/Payload" \
+            "$GITHUB_WORKSPACE/Relay-unsigned.ipa"
+
+          echo "Created Relay-unsigned.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Relay-unsigned-IPA
+          path: Relay-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
